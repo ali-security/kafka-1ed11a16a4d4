@@ -16,6 +16,7 @@
  */
 package org.apache.kafka.common.record;
 
+import org.apache.kafka.common.InvalidRecordException;
 import org.apache.kafka.common.compress.Compression;
 import org.apache.kafka.common.errors.CorruptRecordException;
 import org.apache.kafka.common.header.internals.RecordHeaders;
@@ -1207,6 +1208,26 @@ public class MemoryRecordsTest {
         Records finalSliced = sliced.slice(position, sliced.sizeInBytes() - position);
         assertEquals(sliced.sizeInBytes() - position, finalSliced.sizeInBytes());
         assertEquals(items.subList(3, items.size()), batches(finalSliced), "Read starting from the fourth message");
+    }
+
+    // Log compaction decompresses each batch through filterTo, so it honours the per-record decompressed-body
+    // limit: a record whose decompressed body exceeds the limit is rejected before its body is allocated, while a
+    // generous limit retains it. Covers both the V2 streaming decode and the legacy (v1) deep decode.
+    @Test
+    public void testFilterToEnforcesConfiguredMaxRecordBodySize() {
+        for (byte magic : Arrays.asList(MAGIC_VALUE_V1, MAGIC_VALUE_V2)) {
+            MemoryRecords records = MemoryRecords.withRecords(magic, 0L, Compression.gzip().build(),
+                TimestampType.CREATE_TIME, new SimpleRecord(1L, "key".getBytes(), new byte[1000]));
+
+            MemoryRecords.FilterResult result = records.filterTo(new RetainNonNullKeysFilter(),
+                ByteBuffer.allocate(4096), BufferSupplier.NO_CACHING, 10_000);
+            assertEquals(1, result.messagesRetained(), "magic " + magic);
+
+            InvalidRecordException ex = assertThrows(InvalidRecordException.class,
+                () -> records.filterTo(new RetainNonNullKeysFilter(), ByteBuffer.allocate(4096),
+                    BufferSupplier.NO_CACHING, 100), "magic " + magic);
+            assertTrue(ex.getMessage().contains("exceeds the configured maximum record size of 100"), ex.getMessage());
+        }
     }
 
     private MemoryRecords createMemoryRecords(Args args, Map<Long, Integer> recordsPerOffset) {
